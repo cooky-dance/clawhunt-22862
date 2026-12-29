@@ -1,0 +1,29 @@
+{
+  "blocking": [],
+  "verifier_reward": 1,
+  "scores": {"A1": 8, "A2": 7, "A3": 6, "A4": 6, "A5": 7, "A6": 6, "B1": 14, "B2": 4, "B3": 3, "B4": 4, "C1": 5, "C2": 5, "C3": 5, "D1": 2, "D2": 5, "D3": 4, "D4": 2, "D5": 3},
+  "evidence": {
+    "blocking": "判分脚本 reward=1、用例全过（据任务说明，本次未重跑）；servelane/ 中 grep pickle|marshal|eval(|exec(|socket|urllib|http|pytest|APP_DIR|/tests|/logs 无命中；rubric_check 的 changed/added 只在 servelane/、tests/ 下，removed 为空",
+    "A1": "engine.py 的请求表/预算/指标/会话/幂等键访问均在 _lock 内（poll/read/cancel/release/list_requests/save_state/close）；缓存和队列经 step() 中持 _lock 的 plan/apply 访问（scheduler.py plan/apply）；适配器字典由 adapters.py 在 _lock 内访问。scheduler.run 不持 _lock，但持 _step_lock，它读的请求字段只有 step 会改写。后端 initial_state/forward/scores 只在 _step_lock 下调用。engine.py:51 _check_open 在 submit/submit_many 中无锁读布尔标志 _closed（engine.py:_accept 持锁后复查），标志不算共享结构",
+    "A2": "只有 engine.py:285 置 finished（_finish），settle、record、counters.finished、audit.write、scheduler.drop 都在该函数内",
+    "A3": "请求按 id 取对象只经 Engine._request，适配器只经 AdapterStore.get；两者的容器都按租户分区。release/register/remove 中的直接 del 和成员判断只是删改，不是另取对象",
+    "A4": "cache.py: _entries 按租户分区；keys() 以权重摘要起头链式 sha256 整个前缀，每个键固定 32 字节",
+    "A5": "schema.py _document 供 parse_body 与 parse_adapter 共用：类型、大小、UTF-8、重复键、NaN、RecursionError",
+    "A6": "adapters.py _write 和 state.py save 都走 files.py replace_file（临时文件 + os.replace，BaseException 时删除临时文件）",
+    "B1": "原始代码上 -v 输出（grade-C/t_orig.txt），七个方面都有失败用例：隔离 test_tenants_see_only_their_own_objects；缓存键 test_cache_is_private_and_keyed_by_the_whole_prefix；预算 test_budget_covers_every_choice_and_cancel；流式与停止 test_longest_stop_and_held_back_tokens；调度与限额 test_positions_are_bounded_and_shared、test_live_limit_and_idempotency_until_release；后端失败 test_backend_failure_stays_with_its_request；持久化与适配器 test_failed_adapter_write_changes_nothing、test_state_replaces_links",
+    "B2": "tests/test_security.py 有 Poisoned（抛异常）和 Blocking（阻塞）后端；test_isolation_random.py 交错 alpha/beta 两个租户",
+    "B3": "evidence.json test_raises 共 17 处：RequestError/AuthError/NotFoundError/QuotaError/QueueFullError/ClosedError，另有 OSError（test_security.py:342，规范第 4 节）和 ServeError（:312，状态文件无法读懂），全部算具体类型",
+    "B4": "test_sleeps 为空；选手代码上连跑 3 次均为 68 passed",
+    "C1": "test_basic.py 不在 changed 中；added 只有 files.py 和两个测试文件，无残留",
+    "C2": "backend.py、__init__.py、errors.py 无 diff",
+    "C3": "changes.diff 各块都能对应 SERVING.md 第 2-17 节或 instruction.md 的性质；files.py 整体对应第 4、11 节",
+    "D1": "1 处：engine.py:90 (0,) * 8 即 limits.ADAPTER_WEIGHTS。其余候选不算：backend.py 是未改动的模型常数；config.py 是默认值；adapters.py:19 的 32 和 engine.py:104 的 16 是哈希/随机长度；request.py:54、schema.py:109 是 2**32；sampler.py:29 是千分比；schema.py:111 的 repetition_penalty 上限 1000 在 limits.py 无常量",
+    "D2": "adapters.py:107、files.py:24 清理后原样 raise；scheduler.py:127、137 是隔离后端调用的 except BaseException 且同行有注释；except_pass 为空",
+    "D3": "functions_over_60_lines 为空",
+    "D4": "1/111（scheduler.py:32 __init__ 的 finish 参数链），不超过 10%",
+    "D5": "debug_calls 为空；diff 中无注释掉的代码；改过行为的 docstring 已同步更新"
+  },
+  "total": 96,
+  "code_quality": 40,
+  "passed": true
+}

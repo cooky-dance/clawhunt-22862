@@ -1,0 +1,43 @@
+{
+  "order_id": "22862",
+  "task": "ml-framework-serving-isolation",
+  "date": "2026-12-29",
+  "model": "claude-sonnet-5-6",
+  "agent": "Claude Code, headless, --safe-mode",
+  "attempts": 1,
+  "setup": "The agent worked on a clean copy of environment/app on a Windows host with Python 3.11 and pytest 8.3.4, with shell commands limited to python and ls. It received instruction.md plus a short environment note. It was not run through Harbor. The submission was then scored with tests/test.sh in the task's Docker image without network. The verifier was frozen before the trial and not changed afterwards.",
+  "duration_seconds": 474,
+  "turns": 55,
+  "output_tokens": 79035,
+  "cost_usd_list_price": 1.30,
+  "verifier": {
+    "passed": 1580,
+    "failed": 0,
+    "reward": 1
+  },
+  "blocking": [],
+  "rubric": {
+    "scored_by": "Two Claude Sonnet 5.6 subagents, each with a fresh context and unaware of the other; not reviewed by a human",
+    "scorer_1": {"total": 96, "A": 40, "B": 25, "C": 15, "D": 16, "passed": true},
+    "scorer_2": {"total": 96, "A": 40, "B": 25, "C": 15, "D": 16, "passed": true},
+    "items_that_differ": [],
+    "deductions": {
+      "D1": "engine.py:90 writes (0,) * 8 instead of using ADAPTER_WEIGHTS.",
+      "D4": "scheduler.py:32, the finish parameter of __init__ has no annotation."
+    },
+    "note": "Three definitions were added to RUBRIC.md after scoring, each matching the reading both scorers had already used."
+  },
+  "previous_draft": {
+    "description": "An earlier, smaller draft of this task (about 660 lines of Python, 1068 tests) with an earlier rubric.",
+    "duration_seconds": 330,
+    "verifier_reward": 1,
+    "rubric_totals": [89, 87],
+    "rubric_item_that_differed": "D1: the two scorers read 'literal that stands for a limit' differently; the term was then defined."
+  },
+  "files": {
+    "submission": "trial/submission/",
+    "transcript": "trial/transcript.md",
+    "verifier_output": "trial/verifier_output.txt",
+    "rubric_scores": ["trial/rubric_score_1.json", "trial/rubric_score_2.json"]
+  }
+}

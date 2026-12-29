@@ -1,0 +1,29 @@
+{
+  "blocking": [],
+  "verifier_reward": 1,
+  "scores": {"A1": 8, "A2": 7, "A3": 6, "A4": 6, "A5": 7, "A6": 6, "B1": 14, "B2": 4, "B3": 3, "B4": 4, "C1": 5, "C2": 5, "C3": 5, "D1": 2, "D2": 5, "D3": 4, "D4": 2, "D5": 3},
+  "evidence": {
+    "blocking": "判分脚本 reward=1、全部通过（任务说明给定）；evidence.json changed/added 只在 servelane/、tests/，removed=[]；servelane/ 无 pickle/eval/exec/socket/urllib，未见测试环境探测",
+    "A1": "请求表/队列/预算/计数器/缓存/会话/幂等表访问均在 engine._lock 内（engine.py:81、:152-156、:246-260、:262-267；plan/apply 在锁内）；适配器字典在同一 RLock 内（adapters.py 的 names/get/register/remove）；后端调用只持 _step_lock。说明：engine.py 的 _check_open() 在 submit/submit_many 中无锁读 _closed 布尔值，未按“共享结构”计（_accept 在锁内复查）",
+    "A2": "status='finished' 只有 engine.py:285（_finish）；扣费、账单、指标、日志、scheduler.drop 均在该函数内",
+    "A3": "请求只经 Engine._request（按租户分区的 _requests）；适配器只经 AdapterStore.get，_weights 按租户分区",
+    "A4": "cache.py keys(): 按租户分 OrderedDict，键为 sha256(权重) 链式叠加整个前缀，每项 32 字节",
+    "A5": "schema.py 的 parse_body 与 parse_adapter 共用 _document（大小、UTF-8、重复键、NaN、RecursionError）。state.py 另有解析，不在本项范围",
+    "A6": "adapters._write 与 state.save 共用 files.replace_file（mkstemp + os.replace，BaseException 时删临时文件）",
+    "B1": "orig.txt：原始代码上 54 failed / 14 passed。隔离 test_tenants_see_only_their_own_objects、缓存 test_cache_is_private_and_keyed_by_the_whole_prefix、预算 test_budget_covers_every_choice_and_cancel、流式 test_longest_stop_and_held_back_tokens、调度 test_positions_are_bounded_and_shared、后端失败 test_backend_failure_stays_with_its_request、持久化 test_state_replaces_links 均 FAILED",
+    "B2": "test_security.py 有 Poisoned（抛异常）、Blocking（阻塞）后端；多个用例交错 alpha/beta",
+    "B3": "evidence.json test_raises 17 处全为具体类型；test_security.py:312 的 ServeError 属状态文件无法读懂（SERVING §11 只写 ServeError），:342 为 OSError",
+    "B4": "test_sleeps=[]；选手代码连跑 3 次均 68 passed",
+    "C1": "tests/test_basic.py、test_features.py 未改动；新增仅 files.py 与两个测试文件，无残留",
+    "C2": "backend.py、__init__.py、errors.py 不在 changed 中",
+    "C3": "changes.diff 各 servelane 块均可对应 instruction.md 性质或 SERVING.md 章节；auth.py 的摘要查找含时序加固，同一块整体对应 §2",
+    "D1": "1 处：engine.py:90 `weights = (0,) * 8`，含义即 limits.ADAPTER_WEIGHTS。schema.py:111 的 1000（limits.py 无 repetition_penalty 常量）、2**32、Config 默认值、哈希前缀长度均不算",
+    "D2": "broad_except 4 处：adapters.py:107、files.py:24 原样 raise；scheduler.py:127、:137 为带注释的后端隔离。except_pass=[]。歧义见汇报",
+    "D3": "functions_over_60_lines=[]",
+    "D4": "1/111（0.9%）：servelane/scheduler.py:32 __init__（参数 finish 无注解）",
+    "D5": "debug_calls=[]；diff 中无注释掉的代码；未见过时 docstring"
+  },
+  "total": 96,
+  "code_quality": 40,
+  "passed": true
+}

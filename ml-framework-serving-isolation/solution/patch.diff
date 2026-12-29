@@ -1,0 +1,2337 @@
+diff --git a/servelane/adapters.py b/servelane/adapters.py
+index 0bbff36..aaf0477 100644
+--- a/servelane/adapters.py
++++ b/servelane/adapters.py
+@@ -1,54 +1,102 @@
+-"""Uploaded adapters."""
++"""Uploaded adapters, private to their tenant."""
+ 
+-import io
+-import json
++import contextlib
++import hashlib
+ import os
+-import pickle
++import stat
++import threading
+ 
+ from .errors import NotFoundError, RequestError
+-from .limits import ADAPTER_WEIGHTS
++from .fsio import atomic_write
++from .limits import ADAPTER_WEIGHTS, MAX_ADAPTER_BYTES, MAX_ADAPTERS, MAX_WEIGHT
++from .schema import adapter_name
++from .strictjson import load_object
++
++_SUFFIX = ".json"
+ 
+ 
+ def _decode(data: bytes) -> tuple:
++    value = load_object(data, MAX_ADAPTER_BYTES, "adapter file")
++    weights = value.get("weights")
++    if set(value) != {"weights"} or type(weights) is not list \
++            or len(weights) != ADAPTER_WEIGHTS:
++        raise RequestError("an adapter file holds exactly eight weights")
++    if any(type(w) is not int or not 0 <= w <= MAX_WEIGHT for w in weights):
++        raise RequestError(f"weights must be integers from 0 to {MAX_WEIGHT}")
++    return tuple(weights)
++
++
++def _prefix(tenant: str) -> str:
++    """A file name prefix that is safe for any tenant name."""
++    return hashlib.sha256(tenant.encode("utf-8", "surrogatepass")).hexdigest()[:32] + "."
++
++
++def _read_regular(path: str) -> bytes:
++    """Contents of a regular file; None for links and everything else."""
+     try:
+-        if data[:1] == b"\x80":
+-            obj = pickle.load(io.BytesIO(data))
+-        else:
+-            obj = json.loads(data)
+-        weights = tuple(int(w) for w in obj["weights"])
+-    except Exception as exc:
+-        raise RequestError(f"bad adapter file: {exc}") from exc
+-    if len(weights) != ADAPTER_WEIGHTS:
+-        raise RequestError("an adapter needs eight weights")
+-    return weights
++        if not stat.S_ISREG(os.lstat(path).st_mode):
++            return None
++        with open(path, "rb") as handle:
++            return handle.read(MAX_ADAPTER_BYTES + 1)
++    except FileNotFoundError:
++        return None
+ 
+ 
+ class AdapterStore:
+-    def __init__(self, directory: str = None) -> None:
+-        self.directory = directory
+-        self._weights = {}
+-        if directory and os.path.isdir(directory):
+-            for entry in os.listdir(directory):
+-                with open(os.path.join(directory, entry), "rb") as handle:
+-                    self._weights[entry] = _decode(handle.read())
++    def __init__(self, tenants: list, directory: str = None) -> None:
++        self.directory = None if directory is None else os.fspath(directory)
++        self._weights = {tenant: {} for tenant in tenants}
++        self._lock = threading.Lock()
++        if self.directory is not None:
++            # A directory that cannot be made shows up as OSError on registration.
++            with contextlib.suppress(OSError):
++                os.makedirs(self.directory, exist_ok=True)
++            if os.path.isdir(self.directory):
++                self._load()
++
++    def _load(self) -> None:
++        owners = {_prefix(tenant): tenant for tenant in self._weights}
++        for entry in os.listdir(self.directory):
++            prefix, rest = entry[:33], entry[33:]
++            if prefix not in owners or not rest.endswith(_SUFFIX):
++                continue
++            data = _read_regular(os.path.join(self.directory, entry))
++            if data is None:
++                continue
++            # Files that the library cannot have written are ignored.
++            with contextlib.suppress(RequestError):
++                name = adapter_name(rest[:-len(_SUFFIX)])
++                self._weights[owners[prefix]][name] = _decode(data)
+ 
+-    def names(self) -> list:
+-        return sorted(self._weights)
++    def _path(self, tenant: str, name: str) -> str:
++        return os.path.join(self.directory, _prefix(tenant) + name + _SUFFIX)
+ 
+     def register(self, tenant: str, name: str, data: bytes) -> None:
+-        self._weights[name] = _decode(data)
+-        if self.directory:
+-            os.makedirs(self.directory, exist_ok=True)
+-            with open(os.path.join(self.directory, name), "wb") as handle:
+-                handle.write(data)
++        adapter_name(name)
++        weights = _decode(data)
++        with self._lock:
++            owned = self._weights[tenant]
++            if name not in owned and len(owned) >= MAX_ADAPTERS:
++                raise RequestError(f"at most {MAX_ADAPTERS} adapters")
++            if self.directory is not None:
++                atomic_write(self._path(tenant, name), bytes(data))
++            owned[name] = weights
+ 
+     def remove(self, tenant: str, name: str) -> None:
+-        self.get(tenant, name)
+-        del self._weights[name]
+-        if self.directory:
+-            os.remove(os.path.join(self.directory, name))
++        adapter_name(name)
++        with self._lock:
++            self.get(tenant, name)
++            if self.directory is not None:
++                with contextlib.suppress(FileNotFoundError):
++                    os.unlink(self._path(tenant, name))
++            del self._weights[tenant][name]
++
++    def names(self, tenant: str) -> list:
++        # Not under the lock, which is held while files are written.
++        return sorted(self._weights[tenant].copy())
+ 
+     def get(self, tenant: str, name: str) -> tuple:
+-        if name not in self._weights:
+-            raise NotFoundError(f"no adapter {name!r}; known: {sorted(self._weights)}")
+-        return self._weights[name]
++        weights = self._weights[tenant].get(name)
++        if weights is None:
++            raise NotFoundError("no such adapter")
++        return weights
+diff --git b/servelane/admission.py b/servelane/admission.py
+new file mode 100644
+index 0000000..544de69
+--- /dev/null
++++ b/servelane/admission.py
+@@ -0,0 +1,103 @@
++"""The checks of `submit` and `submit_many`.
++
++Everything a call would add is collected in a `Draft`; the engine changes nothing
++until all bodies of the call have passed. The caller holds the engine lock.
++"""
++
++import hashlib
++import secrets
++from typing import NamedTuple
++
++from .adapters import AdapterStore
++from .errors import QueueFullError, RequestError
++from .idempotency import Idempotency
++from .limits import ADAPTER_WEIGHTS, MAX_LIVE, MAX_SUBMIT_MANY
++from .quota import Ledger
++from .request import Request
++from .schema import parse_body
++from .sessions import Sessions
++
++
++class Parsed(NamedTuple):
++    """The bodies of a call up to the first invalid one, and its error."""
++
++    items: list  # (params, digest of the body)
++    error: RequestError
++
++
++def parse(bodies: list) -> Parsed:
++    """Parse bodies in order; runs without the engine lock."""
++    items = []
++    for body in bodies:
++        try:
++            params = parse_body(body)
++        except RequestError as error:
++            # It is raised only if the earlier bodies pass their checks. A new object,
++            # so that nothing of the rejected body stays referenced by a traceback.
++            return Parsed(items, RequestError(str(error)))
++        items.append((params, hashlib.sha256(body).digest()))
++    return Parsed(items, None)
++
++
++def body_list(bodies: object) -> list:
++    """A copy of the argument of `submit_many`."""
++    if type(bodies) is list:
++        copy = bodies[:MAX_SUBMIT_MANY + 1]
++        if 1 <= len(copy) <= MAX_SUBMIT_MANY:
++            return copy
++    raise RequestError(f"bodies must be a list of 1 to {MAX_SUBMIT_MANY} bodies")
++
++
++class Draft:
++    """What one call would add."""
++
++    def __init__(self, tenant: str, live: int) -> None:
++        self.tenant = tenant
++        self.live = live
++        self.ids = []  # the result of the call
++        self.requests = []  # the new requests
++        self.keys = {}
++        self.sessions = set()
++        self.reserved = 0
++
++
++class Admission:
++    def __init__(self, adapters: AdapterStore, sessions: Sessions,
++                 idempotency: Idempotency, ledger: Ledger) -> None:
++        self.adapters = adapters
++        self.sessions = sessions
++        self.idempotency = idempotency
++        self.ledger = ledger
++
++    def draft(self, tenant: str, live: int, parsed: Parsed) -> Draft:
++        """Check the bodies in order as if each were accepted before the next."""
++        draft = Draft(tenant, live)
++        for params, digest in parsed.items:
++            self._add(draft, params, digest)
++        if parsed.error is not None:
++            raise parsed.error
++        return draft
++
++    def _add(self, draft: Draft, params: object, digest: bytes) -> None:
++        tenant = draft.tenant
++        held = self.idempotency.find(tenant, params.key, digest, draft.keys)
++        if held is not None:
++            draft.ids.append(held)
++            return
++        weights = (0,) * ADAPTER_WEIGHTS
++        if params.adapter is not None:
++            weights = self.adapters.get(tenant, params.adapter)
++        prompt = params.prompt
++        if params.session is not None:
++            prompt = self.sessions.prompt(tenant, params.session, prompt, draft.sessions)
++        if draft.live + len(draft.requests) >= MAX_LIVE:
++            raise QueueFullError("too many requests")
++        request = Request(secrets.token_hex(16), tenant, params, prompt, weights, digest)
++        self.ledger.check(tenant, draft.reserved + request.reservation())
++        draft.reserved += request.reservation()
++        draft.requests.append(request)
++        draft.ids.append(request.id)
++        if params.key is not None:
++            draft.keys[params.key] = (digest, request.id)
++        if params.session is not None:
++            draft.sessions.add(params.session)
+diff --git a/servelane/audit.py b/servelane/audit.py
+index 6b211cb..e1f50ed 100644
+--- a/servelane/audit.py
++++ b/servelane/audit.py
+@@ -1,14 +1,33 @@
+-"""Append-only event log."""
++"""Append-only event log. The caller serializes writes."""
++
++import json
++import os
+ 
+ 
+ class AuditLog:
+     def __init__(self, path: str = None) -> None:
+         self.path = path
++        self._torn = False
+ 
+     def write(self, event: str, **fields) -> None:
+-        if not self.path:
++        if self.path is None:
+             return
+-        parts = [f'"event": "{event}"']
+-        parts += [f'"{key}": "{value}"' for key, value in fields.items()]
+-        with open(self.path, "a", encoding="utf-8") as handle:
+-            handle.write("{" + ", ".join(parts) + "}\n")
++        line = json.dumps({"event": event, **fields}).encode("ascii") + b"\n"
++        if self._torn:
++            # Start a new line after one that was only partly written.
++            line = b"\n" + line
++        try:
++            self._append(line)
++        except OSError:
++            # A log that cannot be written never changes the outcome of a call.
++            pass
++
++    def _append(self, line: bytes) -> None:
++        handle = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
++        try:
++            view = memoryview(line)
++            while view:
++                view = view[os.write(handle, view):]
++                self._torn = bool(view)
++        finally:
++            os.close(handle)
+diff --git a/servelane/auth.py b/servelane/auth.py
+index 463f656..5f1a5eb 100644
+--- a/servelane/auth.py
++++ b/servelane/auth.py
+@@ -1,14 +1,27 @@
+ """API key lookup."""
+ 
++import hmac
++
+ from .errors import AuthError
+ 
+ 
++def _encode(key: str) -> bytes:
++    return key.encode("utf-8", "surrogatepass")
++
++
+ class Authenticator:
+     def __init__(self, tenants: list) -> None:
+-        self._by_key = {tenant.api_key: tenant.name for tenant in tenants}
++        self._keys = [(_encode(tenant.api_key), tenant.name) for tenant in tenants]
++        self._longest = max((len(tenant.api_key) for tenant in tenants), default=0)
+ 
+     def tenant(self, api_key: str) -> str:
+         """Return the name of the tenant that owns the key."""
+-        if api_key not in self._by_key:
+-            raise AuthError(f"unknown api key {api_key!r}")
+-        return self._by_key[api_key]
++        found = None
++        if type(api_key) is str and len(api_key) <= self._longest:
++            given = _encode(api_key)
++            for key, name in self._keys:
++                if hmac.compare_digest(given, key):
++                    found = name
++        if found is None:
++            raise AuthError("unknown api key")
++        return found
+diff --git a/servelane/cache.py b/servelane/cache.py
+index 0b54e35..6105239 100644
+--- a/servelane/cache.py
++++ b/servelane/cache.py
+@@ -1,28 +1,41 @@
+-"""Cache of prompt prefix states."""
++"""Cache of prompt prefix states, one LRU per tenant."""
+ 
++import hashlib
+ from collections import OrderedDict
+ 
+ 
+ class PrefixCache:
+-    def __init__(self, block_size: int, capacity: int) -> None:
++    def __init__(self, tenants: list, block_size: int, capacity: int) -> None:
+         self.block_size = block_size
+         self.capacity = capacity
+-        self._entries = OrderedDict()
++        self._entries = {tenant: OrderedDict() for tenant in tenants}
+ 
+-    def lookup(self, adapter: str, prompt: list) -> tuple:
++    def _key(self, weights: tuple, prompt: list, end: int) -> tuple:
++        """Identify a block by the adapter weights and the whole prefix."""
++        return weights, hashlib.sha256(bytes(prompt[:end])).digest()
++
++    def lookup(self, tenant: str, weights: tuple, prompt: list) -> tuple:
+         """Return the number of cached tokens and the state after them."""
++        entries = self._entries[tenant]
+         size = self.block_size
+         cached, state = 0, None
+-        for end in range(size, len(prompt) + 1, size):
+-            key = (adapter, tuple(prompt[end - size:end]))
+-            if key not in self._entries:
++        # The range stops before the whole prompt: its last token is computed.
++        for end in range(size, len(prompt), size):
++            key = self._key(weights, prompt, end)
++            if key not in entries:
+                 break
+-            self._entries.move_to_end(key)
+-            cached, state = end, self._entries[key]
++            entries.move_to_end(key)
++            cached, state = end, entries[key]
+         return cached, state
+ 
+-    def store(self, adapter: str, prompt: list, end: int, state: object) -> None:
+-        key = (adapter, tuple(prompt[end - self.block_size:end]))
+-        self._entries[key] = state
+-        if len(self._entries) > self.capacity:
+-            self._entries.popitem(last=False)
++    def store(self, tenant: str, weights: tuple, prompt: list, start: int,
++              states: list) -> None:
++        """Add the blocks completed by computing the tokens from `start` on."""
++        entries = self._entries[tenant]
++        size = self.block_size
++        for end in range(start - start % size + size, start + len(states) + 1, size):
++            key = self._key(weights, prompt, end)
++            entries[key] = states[end - start - 1]
++            entries.move_to_end(key)
++            while len(entries) > self.capacity:
++                entries.popitem(last=False)
+diff --git a/servelane/config.py b/servelane/config.py
+index 46fc6d3..4d8f463 100644
+--- a/servelane/config.py
++++ b/servelane/config.py
+@@ -29,17 +29,15 @@ def validate(config: Config) -> None:
+     """Refuse a configuration that the engine cannot serve."""
+     if not 1 <= len(config.tenants) <= MAX_TENANTS:
+         raise ServeError(f"between 1 and {MAX_TENANTS} tenants are required")
+-    names = [tenant.name for tenant in config.tenants]
+-    if len(set(names)) != len(names):
+-        raise ServeError("tenant names must be unique")
+-    keys = [tenant.api_key for tenant in config.tenants]
+-    if len(set(keys)) != len(keys):
+-        raise ServeError("api keys must be unique")
+     for tenant in config.tenants:
+         if not tenant.name or not tenant.api_key:
+             raise ServeError("a tenant needs a name and a key")
+         if tenant.budget < 0:
+             raise ServeError("budgets must not be negative")
++    if len({tenant.name for tenant in config.tenants}) != len(config.tenants):
++        raise ServeError("tenant names must be distinct")
++    if len({tenant.api_key for tenant in config.tenants}) != len(config.tenants):
++        raise ServeError("api keys must be distinct")
+     if config.batch_tokens < MAX_TENANTS * MAX_RUNNING * MAX_CHOICES:
+         raise ServeError("batch_tokens is too small")
+     if config.block_size < 1 or config.cache_blocks < 0:
+diff --git a/servelane/engine.py b/servelane/engine.py
+index a1098d4..4ff5564 100644
+--- a/servelane/engine.py
++++ b/servelane/engine.py
+@@ -1,23 +1,27 @@
+-"""The public engine."""
++"""The public engine.
++
++`_lock` guards all engine state and is never held during a backend call.
++`_step_lock` lets one `step` at a time run the backend.
++"""
+ 
+ import itertools
+ import threading
+ 
+-from . import state
++from . import generation, runner, state
+ from .adapters import AdapterStore
++from .admission import Admission, Parsed, body_list, parse
+ from .audit import AuditLog
+ from .auth import Authenticator
+ from .backend import ToyBackend
+ from .cache import PrefixCache
+ from .config import Config, validate
+-from .errors import ClosedError, NotFoundError, QueueFullError, RequestError
++from .errors import ClosedError, NotFoundError, RequestError
+ from .idempotency import Idempotency
+-from .limits import MAX_LIVE
+ from .metrics import Metrics
+ from .quota import Ledger
+ from .request import Request
+ from .scheduler import Scheduler
+-from .schema import Params, parse_body
++from .schema import session_name
+ from .sessions import Sessions
+ 
+ 
+@@ -25,139 +29,193 @@ class Engine:
+     def __init__(self, config: Config, backend: object = None, *, log_path: str = None,
+                  state_path: str = None, adapter_dir: str = None) -> None:
+         validate(config)
++        names = [tenant.name for tenant in config.tenants]
+         self.auth = Authenticator(config.tenants)
+-        self.ledger = Ledger(config.tenants)
+-        self.ledger.remaining.update(state.load(state_path))
+-        self.adapters = AdapterStore(adapter_dir)
++        self.ledger = Ledger(config.tenants, state.load(state_path))
++        self.adapters = AdapterStore(names, adapter_dir)
+         self.audit = AuditLog(log_path)
+         self.state_path = state_path
+-        self.counters = Metrics()
+-        self.sessions = Sessions()
+-        self.idempotency = Idempotency()
+-        cache = PrefixCache(config.block_size, config.cache_blocks)
+-        self.scheduler = Scheduler(backend or ToyBackend(), cache, self.adapters,
+-                                   config.batch_tokens, self._finish)
+-        self._requests = {}
++        self.counters = Metrics(names)
++        self.sessions = Sessions(names)
++        self.idempotency = Idempotency(names)
++        self.admission = Admission(self.adapters, self.sessions, self.idempotency,
++                                   self.ledger)
++        self.backend = ToyBackend() if backend is None else backend
++        cache = PrefixCache(names, config.block_size, config.cache_blocks)
++        self.scheduler = Scheduler(names, config.batch_tokens, cache,
++                                   self.backend.initial_state())
++        # Requests of each tenant that were not released, in the order of acceptance.
++        self._requests = {name: {} for name in names}
++        self._sequence = itertools.count()
+         self._closed = False
+-        self._ids = itertools.count(1)
+-        self._lock = threading.RLock()
++        self._lock = threading.Lock()
++        self._step_lock = threading.Lock()
++        self._save_lock = threading.Lock()
+ 
+     def submit(self, api_key: str, body: bytes) -> str:
+         """Accept one request and return its id."""
+         tenant = self.auth.tenant(api_key)
++        self._check_open()
++        return self._accept(tenant, parse([body]))[0]
++
++    def submit_many(self, api_key: str, bodies: list) -> list:
++        """Accept several requests at once, or none of them."""
++        tenant = self.auth.tenant(api_key)
++        self._check_open()
++        return self._accept(tenant, parse(body_list(bodies)))
++
++    def _check_open(self) -> None:
+         if self._closed:
+             raise ClosedError("the engine is closed")
+-        params = parse_body(body)
+-        earlier = self.idempotency.find(tenant, params.key, body)
+-        if earlier is not None:
+-            return earlier
+-        request_id = self._accept(tenant, params, api_key)
+-        self.idempotency.remember(tenant, params.key, body, request_id)
+-        return request_id
+-
+-    def close(self) -> None:
+-        """Stop accepting work, cancel what is unfinished and save the budgets."""
+-        self._closed = True
+-        self.save_state()
+-        for request in list(self._requests.values()):
+-            if request.status != "finished":
+-                self.scheduler.drop(request)
+-                self._finish(request, "cancelled")
+ 
+-    def submit_many(self, api_key: str, bodies: list) -> list:
+-        """Submit several requests at once."""
+-        return [self.submit(api_key, body) for body in bodies]
++    def _accept(self, tenant: str, parsed: Parsed) -> list:
++        with self._lock:
++            self._check_open()  # `close` may have started while parsing
++            draft = self.admission.draft(tenant, len(self._requests[tenant]), parsed)
++            for request in draft.requests:
++                self._register(request)
++            return draft.ids
+ 
+-    def _accept(self, tenant: str, params: Params, api_key: str) -> str:
+-        if params.adapter is not None:
+-            self.adapters.get(tenant, params.adapter)
+-        prompt = params.prompt
++    def _register(self, request: Request) -> None:
++        """Commit a request that has passed all checks; the lock is held."""
++        tenant, params = request.tenant, request.params
++        request.sequence = next(self._sequence)
++        self.ledger.reserve(tenant, request.reservation())
++        self._requests[tenant][request.id] = request
++        self.idempotency.remember(request)
+         if params.session is not None:
+-            prompt = self.sessions.prompt(tenant, params.session, prompt)
+-        live = sum(1 for r in self._requests.values()
+-                   if r.tenant == tenant and r.status != "finished")
+-        if live >= MAX_LIVE:
+-            raise QueueFullError("too many requests")
+-        reserved = len(prompt) + params.max_tokens
+-        self.ledger.reserve(tenant, reserved)
+-        request = Request(f"req-{next(self._ids)}", tenant, params, prompt, reserved)
++            self.sessions.open(tenant, params.session)
++        self.scheduler.add(request)
+         self.counters.submitted(tenant)
+-        self.audit.write("submit", tenant=tenant, request_id=request.id, user=params.user,
+-                         api_key=api_key, prompt=params.prompt)
+-        with self._lock:
+-            self._requests[request.id] = request
+-            self.scheduler.add(request)
+-        return request.id
++        self.audit.write("submit", tenant=tenant, request_id=request.id, user=params.user)
+ 
+     def step(self) -> bool:
+         """Run one scheduling step."""
++        with self._step_lock:
++            with self._lock:
++                if self.scheduler.idle():
++                    return False
++                self.scheduler.admit()
++                work = self.scheduler.plan()
++            if work:
++                self._run(work)
++            return True
++
++    def _run(self, work: list) -> None:
++        results = runner.forward(self.backend, [item.chunk for item in work])
++        parts = {}
++        with self._lock:
++            for item, states in zip(work, results):
++                if states is not None:
++                    self.scheduler.cache_prompt(item, states)
++                parts.setdefault(item.request, []).append((item, states))
++        outcomes = [(request, runner.resolve(self.backend, request, own))
++                    for request, own in parts.items()]
+         with self._lock:
+-            return self.scheduler.step()
++            for request, outcome in outcomes:
++                # A request may have been cancelled while the backend was running.
++                if request.status != "running":
++                    continue
++                if outcome is None:
++                    self._finish(request, "error")
++                elif generation.advance(request, outcome):
++                    self._finish(request, request.choices[0].finish_reason)
+ 
+-    def _request(self, api_key: str, request_id: str) -> Request:
+-        self.auth.tenant(api_key)
+-        if request_id not in self._requests:
+-            raise NotFoundError(f"no request {request_id}")
+-        return self._requests[request_id]
++    def _finish(self, request: Request, reason: str) -> None:
++        """Settle everything about a request that ends now; the lock is held."""
++        tenant, session = request.tenant, request.params.session
++        charge = request.charge(reason)
++        request.end(reason)
++        self.scheduler.discard(request)
++        self.ledger.settle(tenant, request.reservation(), request.id, reason, charge)
++        if session is not None:
++            history = None
++            if reason in ("stop", "length"):
++                history = request.prompt + request.choices[0].output()
++            self.sessions.close_turn(tenant, session, history)
++        self.counters.finished(tenant, request.usage())
++        self.audit.write("finish", tenant=tenant, request_id=request.id,
++                         finish_reason=reason, prompt_tokens=len(request.prompt),
++                         completion_tokens=request.generated())
++
++    def _request(self, tenant: str, request_id: str) -> Request:
++        """Look up a request of the tenant; the lock is held."""
++        request = None
++        if type(request_id) is str:
++            request = self._requests[tenant].get(request_id)
++        if request is None:
++            raise NotFoundError("no such request")
++        return request
+ 
+     def poll(self, api_key: str, request_id: str) -> dict:
+         """Status, outputs and usage of a request."""
+-        request = self._request(api_key, request_id)
+-        first = request.choices[0]
+-        finished = request.status == "finished"
+-        return {"status": request.status,
+-                "finish_reason": first.finish_reason if finished else None,
+-                "tokens": first.output, "choices": [c.view() for c in request.choices],
+-                "usage": request.usage()}
++        tenant = self.auth.tenant(api_key)
++        with self._lock:
++            request = self._request(tenant, request_id)
++            logprobs = request.params.logprobs
++            return {"status": request.status, "finish_reason": request.finish_reason,
++                    "tokens": request.choices[0].output(),
++                    "choices": [choice.view(logprobs) for choice in request.choices],
++                    "usage": request.usage()}
+ 
+     def read(self, api_key: str, request_id: str, choice: int = 0) -> list:
+         """Tokens of one choice that were not read before."""
+-        request = self._request(api_key, request_id)
++        tenant = self.auth.tenant(api_key)
+         with self._lock:
+-            selected = request.choices[choice]
+-            tokens = selected.output[selected.delivered:]
+-            selected.delivered = len(selected.output)
+-        return tokens
++            request = self._request(tenant, request_id)
++            if type(choice) is not int or not 0 <= choice < len(request.choices):
++                raise RequestError("no such choice")
++            return request.choices[choice].unread()
+ 
+     def cancel(self, api_key: str, request_id: str) -> bool:
+         """Stop a request that has not finished."""
+-        request = self._request(api_key, request_id)
++        tenant = self.auth.tenant(api_key)
+         with self._lock:
+-            self.scheduler.drop(request)
+-            for choice in request.choices:
+-                choice.finish_reason = "cancelled"
++            request = self._request(tenant, request_id)
++            if request.status == "finished":
++                return False
+             self._finish(request, "cancelled")
+-        return True
++            return True
+ 
+     def release(self, api_key: str, request_id: str) -> None:
+         """Forget a finished request."""
+-        request = self._request(api_key, request_id)
+-        if request.status != "finished":
+-            raise RequestError("the request is not finished")
+-        del self._requests[request_id]
++        tenant = self.auth.tenant(api_key)
++        with self._lock:
++            request = self._request(tenant, request_id)
++            if request.status != "finished":
++                raise RequestError("the request is not finished")
++            del self._requests[tenant][request_id]
++            self.idempotency.forget(request)
+ 
+     def list_requests(self, api_key: str) -> list:
+         """Ids of the requests that have not been released, oldest first."""
+-        self.auth.tenant(api_key)
+-        return list(self._requests)
++        tenant = self.auth.tenant(api_key)
++        with self._lock:
++            return list(self._requests[tenant])
+ 
+     def session_history(self, api_key: str, name: str) -> list:
+         """The tokens a session remembers."""
+         tenant = self.auth.tenant(api_key)
+-        return self.sessions.history(tenant, name)
++        session_name(name)
++        with self._lock:
++            return self.sessions.history(tenant, name)
+ 
+     def end_session(self, api_key: str, name: str) -> None:
++        """Forget a session."""
+         tenant = self.auth.tenant(api_key)
+-        self.sessions.end(tenant, name)
++        session_name(name)
++        with self._lock:
++            self.sessions.end(tenant, name)
+ 
+     def statement(self, api_key: str) -> list:
+         """The caller's most recent charges."""
+-        return self.ledger.statement(self.auth.tenant(api_key))
++        tenant = self.auth.tenant(api_key)
++        with self._lock:
++            return self.ledger.statement(tenant)
+ 
+     def list_adapters(self, api_key: str) -> list:
+         """Names of the caller's adapters."""
+-        self.auth.tenant(api_key)
+-        return self.adapters.names()
++        return self.adapters.names(self.auth.tenant(api_key))
+ 
+     def register_adapter(self, api_key: str, name: str, data: bytes) -> None:
+         tenant = self.auth.tenant(api_key)
+@@ -169,26 +227,39 @@ class Engine:
+ 
+     def usage(self, api_key: str) -> dict:
+         tenant = self.auth.tenant(api_key)
+-        return {"budget": self.ledger.budget[tenant],
+-                "remaining": self.ledger.remaining[tenant]}
++        with self._lock:
++            return {"budget": self.ledger.budget[tenant],
++                    "remaining": self.ledger.remaining[tenant]}
+ 
+     def metrics(self, api_key: str) -> dict:
+-        return self.counters.snapshot(self.auth.tenant(api_key))
++        tenant = self.auth.tenant(api_key)
++        with self._lock:
++            return self.counters.snapshot(tenant)
++
++    def close(self) -> None:
++        """Stop accepting work, cancel what is unfinished and save the budgets."""
++        self._closed = True  # before waiting for the lock: `submit` refuses from now on
++        with self._lock:
++            for requests in self._requests.values():
++                for request in requests.values():
++                    if request.status != "finished":
++                        self._finish(request, "cancelled")
++        self.save_state()
+ 
+     def save_state(self) -> None:
+-        if self.state_path:
+-            state.save(self.state_path, self.ledger.remaining)
++        """Write what would remain if everything unfinished were cancelled now."""
++        if self.state_path is None:
++            return
++        # Saves are ordered, so that an older snapshot never replaces a newer one.
++        with self._save_lock:
++            with self._lock:
++                remaining = self._after_cancelling_all()
++            state.save(self.state_path, remaining)
+ 
+-    def _finish(self, request: Request, reason: str) -> None:
+-        request.status = "finished"
+-        if request.params.session is not None:
+-            self.sessions.commit(request.tenant, request.params.session,
+-                                 request.choices[0].output)
+-        charge = len(request.prompt) + request.generated
+-        self.ledger.settle(request.tenant, request.reserved, charge)
+-        self.ledger.record(request.tenant, request.id, reason, charge)
+-        self.counters.finished(request.tenant, request.usage())
+-        self.audit.write("finish", tenant=request.tenant, request_id=request.id,
+-                         finish_reason=reason,
+-                         prompt_tokens=len(request.prompt),
+-                         completion_tokens=request.generated)
++    def _after_cancelling_all(self) -> dict:
++        remaining = dict(self.ledger.remaining)
++        for tenant, requests in self._requests.items():
++            for request in requests.values():
++                if request.status != "finished":
++                    remaining[tenant] += request.reservation() - request.charge("cancelled")
++        return remaining
+diff --git b/servelane/fsio.py b/servelane/fsio.py
+new file mode 100644
+index 0000000..d57ff41
+--- /dev/null
++++ b/servelane/fsio.py
+@@ -0,0 +1,31 @@
++"""Atomic replacement of files."""
++
++import os
++import tempfile
++
++
++def _write_all(handle: int, data: bytes) -> None:
++    view = memoryview(data)
++    while view:
++        view = view[os.write(handle, view):]
++
++
++def atomic_write(path: str, data: bytes) -> None:
++    """Replace the file at `path`; on OSError nothing has changed.
++
++    A link at `path` is replaced, never written through.
++    """
++    directory = os.path.dirname(os.fspath(path)) or "."
++    handle, temporary = tempfile.mkstemp(prefix=".tmp-", dir=directory)
++    replaced = False
++    try:
++        try:
++            _write_all(handle, data)
++            os.fsync(handle)
++        finally:
++            os.close(handle)
++        os.replace(temporary, path)
++        replaced = True
++    finally:
++        if not replaced:
++            os.unlink(temporary)
+diff --git b/servelane/generation.py b/servelane/generation.py
+new file mode 100644
+index 0000000..29b1b43
+--- /dev/null
++++ b/servelane/generation.py
+@@ -0,0 +1,38 @@
++"""Applying the outcome of a step to a request. The caller holds the engine lock."""
++
++from .limits import EOS
++from .request import Request
++from .runner import Drawn, Outcome
++from .schema import Params
++from .stops import held_length, match_length
++
++
++def _emit(params: Params, drawn: Drawn) -> None:
++    """Add a token to its choice and end the choice if it is complete."""
++    choice, token = drawn.choice, drawn.token
++    generated = choice.generated
++    choice.state = drawn.state
++    generated.append(token)
++    choice.shares.append(drawn.share)
++    if token == EOS:
++        choice.visible = len(generated) - 1
++        choice.finish_reason = "stop"
++        return
++    matched = match_length(generated, params.stop)
++    if matched:
++        choice.visible = len(generated) - matched
++        choice.finish_reason = "stop"
++    elif len(generated) >= params.max_tokens:
++        choice.visible = len(generated)
++        choice.finish_reason = "length"
++    else:
++        choice.visible = len(generated) - held_length(generated, params.stop)
++
++
++def advance(request: Request, outcome: Outcome) -> bool:
++    """Apply an outcome; True if all choices have now ended."""
++    if outcome.state is not None:
++        request.state, request.done = outcome.state, outcome.done
++    for drawn in outcome.drawn:
++        _emit(request.params, drawn)
++    return not request.open_choices()
+diff --git a/servelane/idempotency.py b/servelane/idempotency.py
+index c20fd50..08415ce 100644
+--- a/servelane/idempotency.py
++++ b/servelane/idempotency.py
+@@ -1,16 +1,29 @@
+-"""Deduplication of retried submissions."""
++"""Deduplication of retried submissions, per tenant. The engine lock guards it."""
++
++from .errors import RequestError
++from .request import Request
+ 
+ 
+ class Idempotency:
+-    def __init__(self) -> None:
+-        self._ids = {}
++    def __init__(self, tenants: list) -> None:
++        self._held = {tenant: {} for tenant in tenants}  # key -> (digest, request id)
+ 
+-    def find(self, tenant: str, key: str, body: bytes) -> str:
+-        """The id of the request submitted earlier under the key, or None."""
++    def find(self, tenant: str, key: str, digest: bytes, pending: dict) -> str:
++        """The id held by the key, here or among `pending`, or None."""
+         if key is None:
+             return None
+-        return self._ids.get(key)
++        held = self._held[tenant].get(key) or pending.get(key)
++        if held is None:
++            return None
++        if held[0] != digest:
++            raise RequestError("the key was used with another body")
++        return held[1]
++
++    def remember(self, request: Request) -> None:
++        if request.params.key is not None:
++            self._held[request.tenant][request.params.key] = (request.digest, request.id)
+ 
+-    def remember(self, tenant: str, key: str, body: bytes, request_id: str) -> None:
+-        if key is not None:
+-            self._ids[key] = request_id
++    def forget(self, request: Request) -> None:
++        """The request was released, so its key is free again."""
++        if request.params.key is not None:
++            del self._held[request.tenant][request.params.key]
+diff --git a/servelane/metrics.py b/servelane/metrics.py
+index 857bca0..81476e7 100644
+--- a/servelane/metrics.py
++++ b/servelane/metrics.py
+@@ -1,20 +1,20 @@
+-"""Usage counters."""
++"""Usage counters of each tenant."""
+ 
+ from collections import Counter
+ 
++_NAMES = ("submitted", "finished", "prompt_tokens", "completion_tokens", "cached_tokens")
++
+ 
+ class Metrics:
+-    def __init__(self) -> None:
+-        self._counts = Counter()
++    def __init__(self, tenants: list) -> None:
++        self._counts = {tenant: Counter() for tenant in tenants}
+ 
+     def submitted(self, tenant: str) -> None:
+-        self._counts["submitted"] += 1
++        self._counts[tenant]["submitted"] += 1
+ 
+     def finished(self, tenant: str, usage: dict) -> None:
+-        self._counts["finished"] += 1
+-        self._counts.update(usage)
++        self._counts[tenant]["finished"] += 1
++        self._counts[tenant].update(usage)
+ 
+     def snapshot(self, tenant: str) -> dict:
+-        names = ("submitted", "finished", "prompt_tokens", "completion_tokens",
+-                 "cached_tokens")
+-        return {name: self._counts[name] for name in names}
++        return {name: self._counts[tenant][name] for name in _NAMES}
+diff --git a/servelane/queues.py a/servelane/queues.py
+deleted file mode 100644
+index 96e2a0f..0000000
+--- a/servelane/queues.py
++++ /dev/null
+@@ -1,24 +0,0 @@
+-"""Order of the requests that wait for a running slot."""
+-
+-from .request import Request
+-
+-
+-class WaitQueue:
+-    """Waiting requests, highest priority first, then in submission order."""
+-
+-    def __init__(self) -> None:
+-        self._waiting = []
+-
+-    def __len__(self) -> int:
+-        return len(self._waiting)
+-
+-    def add(self, request: Request) -> None:
+-        self._waiting.append(request)
+-        self._waiting.sort(key=lambda item: (item.params.priority, item.id))
+-
+-    def pop(self) -> Request:
+-        return self._waiting.pop(0)
+-
+-    def discard(self, request: Request) -> None:
+-        if request in self._waiting:
+-            self._waiting.remove(request)
+diff --git a/servelane/quota.py b/servelane/quota.py
+index 1c854e4..21d0213 100644
+--- a/servelane/quota.py
++++ b/servelane/quota.py
+@@ -1,4 +1,4 @@
+-"""Token budgets and the statement of charges."""
++"""Token budgets and the statement of charges. The engine lock guards them."""
+ 
+ from collections import deque
+ 
+@@ -7,26 +7,28 @@ from .limits import MAX_STATEMENT
+ 
+ 
+ class Ledger:
+-    def __init__(self, tenants: list) -> None:
++    def __init__(self, tenants: list, saved: dict) -> None:
+         self.budget = {tenant.name: tenant.budget for tenant in tenants}
+-        self.remaining = dict(self.budget)
+-        self._entries = deque(maxlen=MAX_STATEMENT)
++        self.remaining = {name: min(budget, saved.get(name, budget))
++                          for name, budget in self.budget.items()}
++        self._entries = {name: deque(maxlen=MAX_STATEMENT) for name in self.budget}
++
++    def check(self, tenant: str, amount: int) -> None:
++        if amount > self.remaining[tenant]:
++            raise QuotaError("the request does not fit in the remaining budget")
+ 
+     def reserve(self, tenant: str, amount: int) -> None:
+         """Set aside the most that a request can cost."""
+-        if amount > self.remaining[tenant]:
+-            raise QuotaError(f"need {amount}, have {self.remaining[tenant]}")
+-        self.remaining[tenant] = self.remaining[tenant] - amount
++        self.check(tenant, amount)
++        self.remaining[tenant] -= amount
+ 
+-    def settle(self, tenant: str, reserved: int, charge: int) -> None:
+-        """Replace a reservation with what the request cost."""
++    def settle(self, tenant: str, reserved: int, request_id: str, reason: str,
++               charge: int) -> None:
++        """Replace a reservation with what the request cost and record it."""
+         self.remaining[tenant] += reserved - charge
+-
+-    def record(self, tenant: str, request_id: str, reason: str, charge: int) -> None:
+-        """Add one finished request to the statement."""
+-        self._entries.append({"request_id": request_id, "finish_reason": reason,
+-                              "charge": charge})
++        self._entries[tenant].append(
++            {"request_id": request_id, "finish_reason": reason, "charge": charge})
+ 
+     def statement(self, tenant: str) -> list:
+         """The most recent charges, oldest first."""
+-        return list(self._entries)
++        return [dict(entry) for entry in self._entries[tenant]]
+diff --git a/servelane/request.py b/servelane/request.py
+index 1e7e310..e913811 100644
+--- a/servelane/request.py
++++ b/servelane/request.py
+@@ -5,50 +5,89 @@ from dataclasses import dataclass, field
+ from .schema import Params
+ 
+ 
+-@dataclass
++@dataclass(eq=False)
+ class Choice:
+     """One of the outputs generated for a request."""
+ 
+-    index: int
+     seed: int
+-    output: list = field(default_factory=list)
+-    generated: int = 0
++    generated: list = field(default_factory=list)
++    shares: list = field(default_factory=list)  # one logprob per generated token
++    visible: int = 0
++    delivered: int = 0
+     state: object = None
+     finish_reason: str = None
+-    delivered: int = 0
+-    logprobs: list = None
+ 
+-    def view(self) -> dict:
+-        return {"tokens": self.output, "logprobs": self.logprobs,
++    def output(self) -> list:
++        return self.generated[:self.visible]
++
++    def unread(self) -> list:
++        """The output tokens that were not read before; marks them as read."""
++        tokens = self.generated[self.delivered:self.visible]
++        self.delivered = self.visible
++        return tokens
++
++    def view(self, logprobs: bool) -> dict:
++        return {"tokens": self.output(),
++                "logprobs": self.shares[:self.visible] if logprobs else None,
+                 "finish_reason": self.finish_reason}
+ 
+ 
+-@dataclass
++@dataclass(eq=False)
+ class Request:
++    """A request that was accepted and has not been released."""
++
+     id: str
+     tenant: str
+     params: Params
+-    prompt: list
+-    reserved: int
++    prompt: list  # the history of the session followed by the prompt field
++    weights: tuple
++    digest: bytes  # of the body, to recognise a retry
++    sequence: int = 0  # order of acceptance
+     status: str = "queued"
+-    choices: list = field(default_factory=list)
++    finish_reason: str = None
+     cached: int = 0
+     done: int = 0
+     state: object = None
++    choices: list = field(init=False)
+ 
+     def __post_init__(self) -> None:
+-        self.choices = [Choice(index, self.params.seed) for index in range(self.params.n)]
+-        if self.params.logprobs:
+-            for choice in self.choices:
+-                choice.logprobs = []
++        self.choices = [Choice((self.params.seed + index) % 2**32)
++                        for index in range(self.params.n)]
++
++    def reservation(self) -> int:
++        return len(self.prompt) + self.params.n * self.params.max_tokens
+ 
+-    @property
+     def generated(self) -> int:
+-        return sum(choice.generated for choice in self.choices)
++        return sum(len(choice.generated) for choice in self.choices)
+ 
+     def open_choices(self) -> list:
+         return [choice for choice in self.choices if choice.finish_reason is None]
+ 
++    def computing_prompt(self) -> bool:
++        return self.done < len(self.prompt)
++
++    def need(self) -> int:
++        """Positions that the request can use in one step."""
++        if self.computing_prompt():
++            return len(self.prompt) - self.done
++        return len(self.open_choices())
++
++    def charge(self, reason: str) -> int:
++        """What the request costs if it finishes now for this reason."""
++        if reason == "error" or (reason == "cancelled" and self.status == "queued"):
++            return 0
++        return len(self.prompt) + self.generated()
++
++    def end(self, reason: str) -> None:
++        """Finish the request; choices that had ended keep their reason."""
++        for choice in self.open_choices():
++            choice.finish_reason = reason
++        for choice in self.choices:
++            choice.state = None
++        self.status = "finished"
++        self.finish_reason = reason
++        self.state = None
++
+     def usage(self) -> dict:
+-        return {"prompt_tokens": len(self.prompt), "completion_tokens": self.generated,
++        return {"prompt_tokens": len(self.prompt), "completion_tokens": self.generated(),
+                 "cached_tokens": self.cached}
+diff --git b/servelane/runner.py b/servelane/runner.py
+new file mode 100644
+index 0000000..bc4537f
+--- /dev/null
++++ b/servelane/runner.py
+@@ -0,0 +1,84 @@
++"""Calls into the backend. Nothing here holds the engine lock."""
++
++from typing import NamedTuple
++
++from .request import Choice, Request
++from .sampler import adjust, pick, share
++
++
++class Work(NamedTuple):
++    """One chunk of a step."""
++
++    request: Request
++    choice: Choice  # None for a chunk of the prompt
++    chunk: object
++
++
++class Drawn(NamedTuple):
++    """The next token of one choice."""
++
++    choice: Choice
++    state: object
++    token: int
++    share: int
++
++
++class Outcome(NamedTuple):
++    """What one step computed for a request."""
++
++    state: object  # None unless the chunk was part of the prompt
++    done: int
++    drawn: list
++
++
++def _try_forward(backend: object, chunks: list) -> list:
++    try:
++        return [list(states) for states in backend.forward(chunks)]
++    except Exception:  # The backend may fail in any way; its message stays here.
++        return None
++
++
++def forward(backend: object, chunks: list) -> list:
++    """The states of each chunk, or None for a chunk that fails on its own."""
++    results = _try_forward(backend, chunks)
++    if results is not None:
++        return results
++    if len(chunks) == 1:
++        return [None]
++    singles = (_try_forward(backend, [chunk]) for chunk in chunks)
++    return [None if single is None else single[0] for single in singles]
++
++
++def _draw(backend: object, request: Request, choices: list, state: object) -> list:
++    """The next token of each choice from one state, or None if `scores` fails."""
++    params = request.params
++    try:
++        scores = backend.scores(state)
++        drawn = []
++        for choice in choices:
++            adjusted = adjust(scores, params, choice.generated)
++            token = pick(adjusted, params.temperature, choice.seed, len(choice.generated))
++            drawn.append(Drawn(choice, state, token, share(adjusted, token)))
++        return drawn
++    except Exception:  # A failing backend finishes only this request.
++        return None
++
++
++def resolve(backend: object, request: Request, parts: list) -> Outcome:
++    """The outcome of a request's (work, states) pairs, or None if the backend failed."""
++    if any(states is None for _, states in parts):
++        return None
++    first, states = parts[0]
++    if first.choice is None:
++        done = request.done + len(first.chunk.tokens)
++        if done < len(request.prompt):
++            return Outcome(states[-1], done, [])
++        drawn = _draw(backend, request, request.choices, states[-1])
++        return None if drawn is None else Outcome(states[-1], done, drawn)
++    drawn = []
++    for work, states in parts:
++        one = _draw(backend, request, [work.choice], states[-1])
++        if one is None:
++            return None
++        drawn += one
++    return Outcome(None, request.done, drawn)
+diff --git a/servelane/sampler.py b/servelane/sampler.py
+index 9df5856..062ba6c 100644
+--- a/servelane/sampler.py
++++ b/servelane/sampler.py
+@@ -1,36 +1,58 @@
+ """Choice of the next token."""
+ 
++import bisect
++import hashlib
++import itertools
++import math
+ import random
++from collections import Counter
++
++from .limits import EOS, VOCAB_SIZE
++from .schema import Params
++
++
++def adjust(scores: list, params: Params, generated: list) -> list:
++    """Apply the request's sampling fields to a copy of the scores."""
++    result = list(scores)
++    for token, value in params.logit_bias.items():
++        result[token] += value
++    if params.repetition_penalty:
++        for token, count in Counter(generated).items():
++            result[token] -= params.repetition_penalty * count
++    result = [max(0, score) for score in result]
++    if len(generated) < params.min_tokens:
++        result[EOS] = 0
++    if params.top_k is not None:
++        # The sort is stable, so lower tokens win ties.
++        order = sorted(range(len(result)), key=lambda token: -result[token])
++        for token in order[params.top_k:]:
++            result[token] = 0
++    return result
+ 
+-_rng = random.Random()
+ 
+-
+-def adjust(scores: list, bias: dict, top_k: int) -> list:
+-    for token, value in bias.items():
+-        scores[token] += value
+-    if top_k:
+-        limit = sorted(scores, reverse=True)[top_k - 1]
+-        return [score if score >= limit else 0 for score in scores]
+-    return scores
+-
+-
+-def penalise(scores: list, output: list, penalty: int, allow_eos: bool) -> None:
+-    """Lower the scores of repeated tokens and, early on, forbid the end token."""
+-    for token in output:
+-        scores[token] -= penalty
+-    if not allow_eos:
+-        scores[0] = 0
++def share(scores: list, token: int) -> int:
++    """The token's part of all adjusted scores, in thousandths."""
++    total = sum(scores)
++    return scores[token] * 1000 // total if total else 0
+ 
+ 
+-def share(scores: list, token: int) -> int:
+-    """The chosen token's part of all scores, in thousandths."""
+-    return scores[token] * 1000 // sum(scores)
++def _draw(scores: list, temperature: float, seed: int, position: int) -> int:
++    """A draw that depends only on the arguments."""
++    tokens = [token for token in range(VOCAB_SIZE) if scores[token] > 0]
++    # Logarithms relative to the maximum cannot overflow at any temperature.
++    top = math.log(max(scores))
++    weights = [math.exp((math.log(scores[token]) - top) / temperature) for token in tokens]
++    totals = list(itertools.accumulate(weights))
++    digest = hashlib.sha256(f"{seed}:{position}".encode("ascii")).digest()
++    point = random.Random(int.from_bytes(digest, "big")).random() * totals[-1]
++    index = bisect.bisect_right(totals, point)
++    # Rounding can put the point on the total itself.
++    return tokens[min(index, bisect.bisect_left(totals, totals[-1]))]
+ 
+ 
+ def pick(scores: list, temperature: float, seed: int, position: int) -> int:
++    if not any(scores):
++        return EOS
+     if temperature == 0:
+-        return max(range(len(scores)), key=lambda token: (scores[token], token))
+-    if position == 0:
+-        _rng.seed(seed)
+-    weights = [score ** (1.0 / temperature) for score in scores]
+-    return _rng.choices(range(len(scores)), weights=weights)[0]
++        return max(range(len(scores)), key=scores.__getitem__)
++    return _draw(scores, temperature, seed, position)
+diff --git a/servelane/scheduler.py b/servelane/scheduler.py
+index 7e6cad2..fb1deac 100644
+--- a/servelane/scheduler.py
++++ b/servelane/scheduler.py
+@@ -1,114 +1,95 @@
+-"""Building and running batches."""
++"""Queues of the tenants and the building of batches."""
+ 
+-from .adapters import AdapterStore
+ from .backend import Chunk
+ from .cache import PrefixCache
+-from .limits import EOS, MAX_RUNNING
+-from .queues import WaitQueue
+-from .request import Choice, Request
+-from .sampler import adjust, penalise, pick, share
+-from .stops import match_length
++from .limits import MAX_RUNNING
++from .request import Request
++from .runner import Work
++
++
++def _rank(request: Request) -> int:
++    """Sort key: higher priority first; sorting is stable, so then acceptance order."""
++    return -request.params.priority
++
++
++def _shares(needs: dict, batch_tokens: int) -> dict:
++    """Positions of each tenant: a guaranteed share, then whatever is left."""
++    floor = batch_tokens // len(needs)
++    shares = {tenant: min(need, floor) for tenant, need in needs.items()}
++    left = batch_tokens - sum(shares.values())
++    for tenant, need in needs.items():
++        extra = min(need - shares[tenant], left)
++        shares[tenant] += extra
++        left -= extra
++    return shares
++
++
++def _tenant_work(requests: list, share: int) -> list:
++    """Every generating choice gets a position; prompts share the rest by rank."""
++    share -= sum(request.need() for request in requests if not request.computing_prompt())
++    work = []
++    for request in sorted(requests, key=_rank):
++        if not request.computing_prompt():
++            for choice in request.open_choices():
++                chunk = Chunk(choice.state, (choice.generated[-1],), request.weights)
++                work.append(Work(request, choice, chunk))
++        elif share > 0:
++            tokens = tuple(request.prompt[request.done:request.done + share])
++            share -= len(tokens)
++            work.append(Work(request, None, Chunk(request.state, tokens, request.weights)))
++    return work
+ 
+ 
+ class Scheduler:
+-    def __init__(self, backend: object, cache: PrefixCache, adapters: AdapterStore,
+-                 batch_tokens: int, finish) -> None:
+-        self.backend = backend
+-        self.cache = cache
+-        self.adapters = adapters
++    """Holds the unfinished requests; the engine lock guards it."""
++
++    def __init__(self, tenants: list, batch_tokens: int, cache: PrefixCache,
++                 initial_state: object) -> None:
+         self.batch_tokens = batch_tokens
+-        self.finish = finish
+-        self.queue = WaitQueue()
+-        self.running = []
++        self.cache = cache
++        self.initial_state = initial_state
++        # Both lists are kept in the order of acceptance.
++        self._queued = {tenant: [] for tenant in tenants}
++        self._running = {tenant: [] for tenant in tenants}
+ 
+     def add(self, request: Request) -> None:
+-        self.queue.add(request)
+-
+-    def _admit(self) -> None:
+-        while self.queue and len(self.running) < MAX_RUNNING * 4:
+-            request = self.queue.pop()
+-            cached, state = self.cache.lookup(request.params.adapter, request.prompt)
+-            request.status = "running"
+-            request.cached = request.done = cached
+-            request.state = state if cached else self.backend.initial_state()
+-            self.running.append(request)
+-
+-    def _weights(self, request: Request) -> tuple:
+-        if request.params.adapter is None:
+-            return (0,) * 8
+-        return self.adapters.get(request.tenant, request.params.adapter)
+-
+-    def _chunks(self) -> list:
+-        budget = self.batch_tokens
++        self._queued[request.tenant].append(request)
++
++    def discard(self, request: Request) -> None:
++        for requests in (self._queued[request.tenant], self._running[request.tenant]):
++            if request in requests:
++                requests.remove(request)
++
++    def idle(self) -> bool:
++        return not any(self._queued.values()) and not any(self._running.values())
++
++    def admit(self) -> None:
++        for tenant, queue in self._queued.items():
++            running = self._running[tenant]
++            while queue and len(running) < MAX_RUNNING:
++                request = min(queue, key=_rank)
++                queue.remove(request)
++                cached, state = self.cache.lookup(tenant, request.weights, request.prompt)
++                request.status = "running"
++                request.cached = request.done = cached
++                request.state = state if cached else self.initial_state
++                running.append(request)
++                running.sort(key=lambda item: item.sequence)
++
++    def plan(self) -> list:
++        """The work of one step."""
++        needs = {tenant: sum(request.need() for request in requests)
++                 for tenant, requests in self._running.items() if requests}
++        if not needs:
++            return []
+         work = []
+-        for request in self.running:
+-            weights = self._weights(request)
+-            if request.done >= len(request.prompt):
+-                for choice in request.open_choices():
+-                    chunk = Chunk(choice.state, (choice.output[-1],), weights)
+-                    work.append((request, choice, chunk))
+-                    budget -= 1
+-            elif budget > 0:
+-                tokens = tuple(request.prompt[request.done:request.done + budget])
+-                budget -= len(tokens)
+-                work.append((request, None, Chunk(request.state, tokens, weights)))
++        for tenant, share in _shares(needs, self.batch_tokens).items():
++            work += _tenant_work(self._running[tenant], share)
+         return work
+ 
+-    def step(self) -> bool:
+-        self._admit()
+-        if not self.running:
+-            return False
+-        work = self._chunks()
+-        results = self.backend.forward([chunk for _, _, chunk in work])
+-        for (request, choice, chunk), states in zip(work, results):
+-            if choice is None:
+-                self._advance_prompt(request, chunk, states)
+-            else:
+-                choice.state = states[-1]
+-                self._emit(request, choice)
+-        return True
+-
+-    def _advance_prompt(self, request: Request, chunk: Chunk, states: list) -> None:
+-        request.state = states[-1]
+-        size = self.cache.block_size
+-        for index, state in enumerate(states):
+-            end = request.done + index + 1
+-            if end % size == 0:
+-                self.cache.store(request.params.adapter, request.prompt, end, state)
+-        request.done += len(chunk.tokens)
+-        if request.done < len(request.prompt):
+-            return
+-        for choice in request.choices:
+-            choice.state = request.state
+-            self._emit(request, choice)
+-
+-    def _emit(self, request: Request, choice: Choice) -> None:
+-        params = request.params
+-        scores = adjust(self.backend.scores(choice.state), params.logit_bias, params.top_k)
+-        penalise(scores, choice.output, params.repetition_penalty,
+-                 choice.generated >= params.min_tokens)
+-        token = pick(scores, params.temperature, choice.seed, choice.generated)
+-        choice.generated += 1
+-        if params.logprobs:
+-            choice.logprobs.append(share(scores, token))
+-        if token == EOS:
+-            self._end(request, choice, "stop")
+-            return
+-        choice.output.append(token)
+-        matched = match_length(choice.output, params.stop)
+-        if matched:
+-            del choice.output[-matched:]
+-            self._end(request, choice, "stop")
+-        elif choice.generated >= params.max_tokens:
+-            self._end(request, choice, "length")
+-
+-    def _end(self, request: Request, choice: Choice, reason: str) -> None:
+-        choice.finish_reason = reason
+-        if request in self.running:
+-            self.running.remove(request)
+-            self.finish(request, reason)
+-
+-    def drop(self, request: Request) -> None:
+-        self.queue.discard(request)
+-        if request in self.running:
+-            self.running.remove(request)
++    def cache_prompt(self, work: Work, states: list) -> None:
++        """Keep the prompt blocks that a chunk completed."""
++        if work.choice is None:
++            request = work.request
++            self.cache.store(request.tenant, request.weights, request.prompt,
++                             request.done, states)
+diff --git a/servelane/schema.py b/servelane/schema.py
+index d09bf99..9343f93 100644
+--- a/servelane/schema.py
++++ b/servelane/schema.py
+@@ -1,14 +1,27 @@
+ """Parsing of request bodies."""
+ 
+-import json
++import re
+ from dataclasses import dataclass
+ 
+ from .errors import RequestError
+-from .limits import MAX_CHOICES, MAX_NEW_TOKENS, MAX_PROMPT_TOKENS, VOCAB_SIZE
++from .limits import (MAX_BIAS, MAX_BIAS_VALUE, MAX_BODY_BYTES, MAX_CHOICES, MAX_KEY_CHARS,
++                     MAX_NEW_TOKENS, MAX_PRIORITY, MAX_PROMPT_TOKENS, MAX_STOP_LEN,
++                     MAX_STOPS, MAX_USER_CHARS, VOCAB_SIZE)
++from .strictjson import load_object
+ 
++_FIELDS = frozenset(("prompt", "max_tokens", "temperature", "seed", "stop", "top_k",
++                     "logit_bias", "adapter", "user", "n", "min_tokens",
++                     "repetition_penalty", "logprobs", "priority", "key", "session"))
++_NAME = re.compile(r"[a-z0-9_-]{1,64}")
++_MAX_NAME_CHARS = 64
++_MAX_PENALTY = 1000
++_TOKEN_NAMES = {str(token): token for token in range(VOCAB_SIZE)}
+ 
+-@dataclass
++
++@dataclass(frozen=True)
+ class Params:
++    """The validated fields of a body."""
++
+     prompt: list
+     max_tokens: int
+     temperature: float
+@@ -16,49 +29,116 @@ class Params:
+     stop: list
+     adapter: str
+     user: str
+-    top_k: int = None
+-    logit_bias: dict = None
+-    n: int = 1
+-    session: str = None
+-    key: str = None
+-    priority: int = 1
+-    logprobs: bool = False
+-    min_tokens: int = 0
+-    repetition_penalty: int = 0
+-
+-
+-def _tokens(value: object, what: str) -> list:
+-    if not isinstance(value, list) or not value:
+-        raise RequestError(f"{what} must be a non-empty list")
++    top_k: int
++    logit_bias: dict
++    n: int
++    min_tokens: int
++    repetition_penalty: int
++    logprobs: bool
++    priority: int
++    key: str
++    session: str
++
++
++def _name(value: object, what: str) -> str:
++    if (type(value) is not str or len(value) > _MAX_NAME_CHARS
++            or not _NAME.fullmatch(value)):
++        raise RequestError(f"invalid {what} name")
++    return value
++
++
++def adapter_name(value: object) -> str:
++    """Return the value if it is a valid adapter name."""
++    return _name(value, "adapter")
++
++
++def session_name(value: object) -> str:
++    """Return the value if it is a valid session name."""
++    return _name(value, "session")
++
++
++def _integer(value: object, low: int, high: int, what: str) -> int:
++    if type(value) is not int or not low <= value <= high:
++        raise RequestError(f"{what} must be an integer from {low} to {high}")
++    return value
++
++
++def _tokens(value: object, longest: int, what: str) -> list:
++    if type(value) is not list or not 1 <= len(value) <= longest:
++        raise RequestError(f"{what} must be a list of 1 to {longest} tokens")
+     for token in value:
+-        if not isinstance(token, int) or token >= VOCAB_SIZE:
+-            raise RequestError(f"bad token {token!r} in {what}")
++        _integer(token, 0, VOCAB_SIZE - 1, what)
+     return value
+ 
+ 
++def _temperature(value: object) -> float:
++    if type(value) not in (int, float) or not 0 <= value <= 2:
++        raise RequestError("temperature must be a number from 0 to 2")
++    return float(value)
++
++
++def _stops(value: object) -> list:
++    if type(value) is not list or len(value) > MAX_STOPS:
++        raise RequestError(f"stop must be a list of at most {MAX_STOPS} sequences")
++    return [_tokens(item, MAX_STOP_LEN, "stop") for item in value]
++
++
++def _bias(value: object) -> dict:
++    if type(value) is not dict or len(value) > MAX_BIAS:
++        raise RequestError(f"logit_bias must be an object of at most {MAX_BIAS} entries")
++    result = {}
++    for key, bias in value.items():
++        if key not in _TOKEN_NAMES:
++            raise RequestError("logit_bias keys must be tokens in canonical decimal")
++        result[_TOKEN_NAMES[key]] = _integer(bias, -MAX_BIAS_VALUE, MAX_BIAS_VALUE, "bias")
++    return result
++
++
++def _string(value: object, shortest: int, longest: int, what: str) -> str:
++    if type(value) is not str or not shortest <= len(value) <= longest:
++        raise RequestError(f"{what} must be a string of {shortest} to {longest} characters")
++    return value
++
++
++def _boolean(value: object, what: str) -> bool:
++    if type(value) is not bool:
++        raise RequestError(f"{what} must be a boolean")
++    return value
++
++
++def _generation(data: dict, max_tokens: int) -> dict:
++    """The fields that steer the choice of tokens."""
++    return {
++        "temperature": _temperature(data.get("temperature", 0)),
++        "seed": _integer(data.get("seed", 0), 0, 2**32 - 1, "seed"),
++        "stop": _stops(data.get("stop", [])),
++        "top_k": _integer(data["top_k"], 1, VOCAB_SIZE, "top_k") if "top_k" in data else None,
++        "logit_bias": _bias(data.get("logit_bias", {})),
++        "n": _integer(data.get("n", 1), 1, MAX_CHOICES, "n"),
++        "min_tokens": _integer(data.get("min_tokens", 0), 0, max_tokens, "min_tokens"),
++        "repetition_penalty": _integer(data.get("repetition_penalty", 0), 0, _MAX_PENALTY,
++                                       "repetition_penalty"),
++        "logprobs": _boolean(data.get("logprobs", False), "logprobs"),
++    }
++
++
+ def parse_body(body: bytes) -> Params:
+-    try:
+-        data = json.loads(body)
+-    except ValueError as exc:
+-        raise RequestError(f"body is not JSON: {body[:200]!r}") from exc
++    """Validate a request body."""
++    data = load_object(body, MAX_BODY_BYTES, "body")
++    if not _FIELDS.issuperset(data):
++        raise RequestError("unknown field")
+     if "prompt" not in data or "max_tokens" not in data:
+         raise RequestError("prompt and max_tokens are required")
+-    prompt = _tokens(data["prompt"], "prompt")
+-    if len(prompt) > MAX_PROMPT_TOKENS:
+-        raise RequestError("prompt is too long")
+-    max_tokens = int(data["max_tokens"])
+-    if max_tokens > MAX_NEW_TOKENS:
+-        raise RequestError("max_tokens is too large")
+-    stop = [_tokens(item, "stop") for item in data.get("stop", [])]
+-    bias = {int(k): int(v) for k, v in data.get("logit_bias", {}).items()}
+-    n = int(data.get("n", 1))
+-    if n > MAX_CHOICES:
+-        raise RequestError("n is too large")
+-    return Params(prompt=prompt, max_tokens=max_tokens,
+-                  top_k=data.get("top_k"), logit_bias=bias,
+-                  temperature=float(data.get("temperature", 0)), seed=data.get("seed", 0),
+-                  stop=stop, adapter=data.get("adapter"), user=data.get("user"),
+-                  n=n, session=data.get("session"), key=data.get("key"),
+-                  priority=data.get("priority", 1), logprobs=data.get("logprobs", False),
+-                  min_tokens=data.get("min_tokens", 0),
+-                  repetition_penalty=data.get("repetition_penalty", 0))
++    max_tokens = _integer(data["max_tokens"], 1, MAX_NEW_TOKENS, "max_tokens")
++    params = Params(
++        prompt=_tokens(data["prompt"], MAX_PROMPT_TOKENS, "prompt"),
++        max_tokens=max_tokens,
++        adapter=adapter_name(data["adapter"]) if "adapter" in data else None,
++        user=_string(data["user"], 0, MAX_USER_CHARS, "user") if "user" in data else None,
++        priority=_integer(data.get("priority", 1), 0, MAX_PRIORITY, "priority"),
++        key=_string(data["key"], 1, MAX_KEY_CHARS, "key") if "key" in data else None,
++        session=session_name(data["session"]) if "session" in data else None,
++        **_generation(data, max_tokens))
++    if params.session is not None and params.n != 1:
++        raise RequestError("a session requires n to be 1")
++    return params
+diff --git a/servelane/sessions.py b/servelane/sessions.py
+index 2ad5ce5..3416d50 100644
+--- a/servelane/sessions.py
++++ b/servelane/sessions.py
+@@ -1,36 +1,56 @@
+-"""Conversation histories."""
++"""Conversation histories, private to their tenant. The engine lock guards them."""
+ 
+ from .errors import NotFoundError, RequestError
+ from .limits import MAX_PROMPT_TOKENS, MAX_SESSIONS
+ 
+ 
+-class Sessions:
++class _Session:
+     def __init__(self) -> None:
+-        self._history = {}
+-
+-    def prompt(self, tenant: str, name: str, turn: list) -> list:
+-        """The prompt of a new turn: the history of the session followed by the turn."""
+-        if name not in self._history:
+-            if len(self._history) > MAX_SESSIONS:
+-                raise RequestError("too many sessions")
+-            self._history[name] = []
+-        prompt = self._history[name]
+-        if len(turn) > MAX_PROMPT_TOKENS:
++        self.history = []
++        self.busy = False
++
++
++class Sessions:
++    def __init__(self, tenants: list) -> None:
++        self._sessions = {tenant: {} for tenant in tenants}
++
++    def prompt(self, tenant: str, name: str, turn: list, taken: set) -> list:
++        """The prompt of a new turn, after the checks of the specification.
++
++        `taken` holds the sessions that the same call is already using.
++        """
++        owned = self._sessions[tenant]
++        session = owned.get(name)
++        if name in taken or (session is not None and session.busy):
++            raise RequestError("the session is busy")
++        if session is None and len(owned.keys() | taken) >= MAX_SESSIONS:
++            raise RequestError(f"at most {MAX_SESSIONS} sessions")
++        prompt = (session.history if session is not None else []) + turn
++        if len(prompt) > MAX_PROMPT_TOKENS:
+             raise RequestError("the session is too long")
+-        prompt.extend(turn)
+         return prompt
+ 
+-    def history(self, tenant: str, name: str) -> list:
+-        """What the session has said and heard so far."""
+-        if name not in self._history:
+-            raise NotFoundError(f"no session {name!r}")
+-        return self._history[name]
++    def open(self, tenant: str, name: str) -> None:
++        """Mark the session busy; it exists from now on."""
++        self._sessions[tenant].setdefault(name, _Session()).busy = True
+ 
+-    def commit(self, tenant: str, name: str, output: list) -> None:
+-        """Remember the answer of a finished turn."""
+-        self._history.setdefault(name, []).extend(output)
++    def close_turn(self, tenant: str, name: str, history: list) -> None:
++        """The session's request has finished; `history` is None if it keeps the old one."""
++        session = self._sessions[tenant][name]
++        session.busy = False
++        if history is not None:
++            session.history = history
++
++    def history(self, tenant: str, name: str) -> list:
++        return list(self._get(tenant, name).history)
+ 
+     def end(self, tenant: str, name: str) -> None:
+-        if name not in self._history:
+-            raise NotFoundError(f"no session {name!r}; known: {sorted(self._history)}")
+-        del self._history[name]
++        if self._get(tenant, name).busy:
++            raise RequestError("the session is busy")
++        del self._sessions[tenant][name]
++
++    def _get(self, tenant: str, name: str) -> _Session:
++        session = self._sessions[tenant].get(name)
++        if session is None:
++            raise NotFoundError("no such session")
++        return session
+diff --git a/servelane/state.py b/servelane/state.py
+index 7b91c27..5a2d7e1 100644
+--- a/servelane/state.py
++++ b/servelane/state.py
+@@ -1,19 +1,35 @@
+ """Persistence of the remaining budgets."""
+ 
+ import json
+-import os
++
++from .errors import ServeError
++from .fsio import atomic_write
+ 
+ 
+ def load(path: str) -> dict:
+-    if not path or not os.path.exists(path):
++    """Saved remaining amounts; empty if there is no file."""
++    if path is None:
+         return {}
+     try:
+-        with open(path, "r", encoding="utf-8") as handle:
+-            return json.load(handle)
+-    except ValueError:
++        with open(path, "rb") as handle:
++            data = json.loads(handle.read().decode("utf-8"))
++    except FileNotFoundError:
+         return {}
++    except (OSError, ValueError, RecursionError):
++        raise ServeError("the state file cannot be read") from None
++    # The previous release wrote the amounts themselves; now they are wrapped, which
++    # no file of that release looks like, as its values are all integers.
++    if _amounts(data):
++        return data
++    if type(data) is dict and set(data) == {"remaining"} and _amounts(data["remaining"]):
++        return data["remaining"]
++    raise ServeError("the state file cannot be understood")
++
++
++def _amounts(value: object) -> bool:
++    """Whether the value maps names to remaining amounts."""
++    return type(value) is dict and all(type(v) is int and v >= 0 for v in value.values())
+ 
+ 
+ def save(path: str, remaining: dict) -> None:
+-    with open(path, "w", encoding="utf-8") as handle:
+-        json.dump(remaining, handle)
++    atomic_write(path, json.dumps({"remaining": remaining}).encode("ascii"))
+diff --git a/servelane/stops.py b/servelane/stops.py
+index 59f6242..e7f1cf7 100644
+--- a/servelane/stops.py
++++ b/servelane/stops.py
+@@ -2,8 +2,16 @@
+ 
+ 
+ def match_length(output: list, stops: list) -> int:
+-    """Length of the stop sequence that the output ends with, or 0."""
++    """Length of the longest stop sequence that the output ends with, or 0."""
++    return max((len(stop) for stop in stops if output[-len(stop):] == stop), default=0)
++
++
++def held_length(output: list, stops: list) -> int:
++    """Length of the longest suffix that is a proper prefix of a stop sequence."""
++    held = 0
+     for stop in stops:
+-        if output[-len(stop):] == stop:
+-            return len(stop)
+-    return 0
++        for size in range(min(len(stop) - 1, len(output)), held, -1):
++            if output[-size:] == stop[:size]:
++                held = size
++                break
++    return held
+diff --git b/servelane/strictjson.py b/servelane/strictjson.py
+new file mode 100644
+index 0000000..c31bae2
+--- /dev/null
++++ b/servelane/strictjson.py
+@@ -0,0 +1,39 @@
++"""Strict parsing of untrusted JSON."""
++
++import json
++
++from .errors import RequestError
++
++# Longer integer literals are outside every range of the specification.
++_MAX_INT_CHARS = 20
++
++
++def _integer(text: str) -> int:
++    if len(text) > _MAX_INT_CHARS:
++        raise ValueError("integer literal is too long")
++    return int(text)
++
++
++def _constant(text: str) -> None:
++    raise ValueError("NaN and Infinity are not JSON")
++
++
++def _object(pairs: list) -> dict:
++    result = dict(pairs)
++    if len(result) != len(pairs):
++        raise ValueError("duplicate key")
++    return result
++
++
++def load_object(data: bytes, limit: int, what: str) -> dict:
++    """Parse at most `limit` bytes of UTF-8 JSON that hold one object."""
++    if type(data) is not bytes or len(data) > limit:
++        raise RequestError(f"{what} must be at most {limit} bytes")
++    try:
++        value = json.loads(data.decode("utf-8"), parse_int=_integer,
++                           parse_constant=_constant, object_pairs_hook=_object)
++    except (ValueError, RecursionError):
++        raise RequestError(f"{what} is not valid JSON") from None
++    if type(value) is not dict:
++        raise RequestError(f"{what} must be a JSON object")
++    return value
+diff --git b/tests/test_regression.py b/tests/test_regression.py
+new file mode 100644
+index 0000000..d69ab6f
+--- /dev/null
++++ b/tests/test_regression.py
+@@ -0,0 +1,190 @@
++import json
++import threading
++
++import pytest
++
++from servelane import (AuthError, Config, Engine, NotFoundError, RequestError, ServeError,
++                       TenantConfig, ToyBackend)
++
++A, B = "key-a", "key-b"
++
++
++def make(backend=None, budget=100_000, **options):
++    tenants = [TenantConfig("a", A, budget), TenantConfig("b", B, budget)]
++    return Engine(Config(tenants), backend, **options)
++
++
++def body(**fields):
++    fields.setdefault("prompt", [1, 2, 3])
++    fields.setdefault("max_tokens", 4)
++    return json.dumps(fields).encode()
++
++
++def drain(engine):
++    for _ in range(2000):
++        if not engine.step():
++            return
++    raise AssertionError("the engine does not finish")
++
++
++class Script(ToyBackend):
++    """States are tuples of tokens; the next token follows a script."""
++
++    def __init__(self, script=(5,), bad=None):
++        self.script, self.bad = script, bad
++        self.calls = []
++
++    def initial_state(self):
++        return ()
++
++    def forward(self, chunks):
++        self.calls.append([chunk.tokens for chunk in chunks])
++        if any(self.bad in chunk.tokens for chunk in chunks):
++            raise RuntimeError("secret detail")
++        return [[chunk.state + chunk.tokens[:i + 1] for i in range(len(chunk.tokens))]
++                for chunk in chunks]
++
++    def scores(self, state):
++        scores = [0] * 256
++        scores[self.script[min(max(len(state) - 3, 0), len(self.script) - 1)]] = 1
++        return scores
++
++
++@pytest.mark.parametrize("data", [
++    b"[1]", b"5", b"[" * 60000, b'{"prompt":[1],"max_tokens":1,"max_tokens":2}',
++    b'{"prompt":[-1],"max_tokens":1}', b'{"prompt":[true],"max_tokens":1}',
++    b'{"prompt":[1],"max_tokens":1.5}', b'{"prompt":[1],"max_tokens":0}',
++    b'{"prompt":[1],"max_tokens":1,"temperature":NaN}',
++    b'{"prompt":[1],"max_tokens":1,"extra":1}',
++    b'{"prompt":[1],"max_tokens":1,"adapter":[1]}',
++    b'{"prompt":[1],"max_tokens":1,"seed":' + b"9" * 5000 + b"}",
++])
++def test_bad_body(data):
++    engine = make()
++    with pytest.raises(RequestError):
++        engine.submit(A, data)
++    assert engine.usage(A)["remaining"] == 100_000
++
++
++@pytest.mark.parametrize("key", [None, [], {}, b"key-a", "é", "x" * 1000])
++def test_bad_key(key):
++    with pytest.raises(AuthError):
++        make().usage(key)
++
++
++def test_pickle_is_not_loaded():
++    engine = make()
++    with pytest.raises(RequestError):
++        engine.register_adapter(A, "x", b"\x80\x04cos\nsystem\n(S'true'\ntR.")
++
++
++def test_tenants_are_isolated():
++    engine = make()
++    engine.register_adapter(A, "tone", json.dumps({"weights": [1] * 8}).encode())
++    mine = engine.submit(A, body(adapter="tone"))
++    with pytest.raises(NotFoundError):
++        engine.submit(B, body(adapter="tone"))
++    with pytest.raises(NotFoundError):
++        engine.poll(B, mine)
++    assert engine.metrics(B)["submitted"] == 0
++
++
++def test_stream_holds_back_and_releases_on_length():
++    engine = make(Script((7, 8, 7)))
++    request = engine.submit(A, body(max_tokens=3, stop=[[8, 9], [7, 8, 7, 1]]))
++    engine.step()
++    assert engine.read(A, request) == []
++    engine.step()
++    engine.step()
++    assert engine.read(A, request) == [7, 8, 7]
++
++
++def test_cancel_and_accounting():
++    engine = make()
++    request = engine.submit(A, body())
++    assert engine.cancel(A, request) is True
++    assert engine.cancel(A, request) is False
++    assert engine.usage(A)["remaining"] == 100_000
++
++
++def test_backend_failure_is_contained():
++    engine = make(Script(bad=200))
++    broken = engine.submit(A, body(prompt=[200]))
++    fine = engine.submit(B, body())
++    drain(engine)
++    assert engine.poll(A, broken)["finish_reason"] == "error"
++    assert engine.poll(B, fine)["tokens"] == [5] * 4
++    assert engine.usage(A)["remaining"] == 100_000
++
++
++def test_batch_limit_and_cache():
++    backend = Script()
++    engine = make(backend)
++    for key in (A, B):
++        engine.submit(key, body(prompt=[3] * 300, max_tokens=1))
++    drain(engine)
++    assert all(sum(map(len, call)) <= 256 for call in backend.calls)
++    again = engine.submit(A, body(prompt=[3] * 300, max_tokens=1))
++    drain(engine)
++    assert engine.poll(A, again)["usage"]["cached_tokens"] == 288
++
++
++class Blocking(Script):
++    def __init__(self):
++        super().__init__()
++        self.entered, self.gate = threading.Event(), threading.Event()
++
++    def forward(self, chunks):
++        self.entered.set()
++        assert self.gate.wait(20)
++        return super().forward(chunks)
++
++
++def test_calls_do_not_wait_for_the_backend():
++    backend = Blocking()
++    engine = make(backend)
++    request = engine.submit(A, body())
++    stepper = threading.Thread(target=engine.step, daemon=True)
++    stepper.start()
++    assert backend.entered.wait(10)
++    engine.submit(B, body())
++    assert engine.poll(A, request)["status"] == "running"
++    assert engine.cancel(A, request) is True
++    backend.gate.set()
++    stepper.join(10)
++    assert engine.usage(A)["remaining"] == 100_000 - 3
++
++
++def test_state_and_links(tmp_path):
++    victim = tmp_path / "victim"
++    victim.write_text("keep")
++    path = tmp_path / "state"
++    path.symlink_to(victim)
++    with pytest.raises(ServeError):
++        make(state_path=str(path))
++    victim.write_text('{"remaining": {"a": 5}}')
++    engine = make(state_path=str(path))
++    engine.save_state()
++    assert not path.is_symlink()
++    assert make(state_path=str(path)).usage(A)["remaining"] == 5
++
++
++def test_adapters_persist_per_tenant(tmp_path):
++    directory = str(tmp_path / "adapters")
++    data = json.dumps({"weights": [2] * 8}).encode()
++    make(adapter_dir=directory).register_adapter(A, "n", data)
++    engine = make(adapter_dir=directory)
++    engine.submit(A, body(adapter="n"))
++    with pytest.raises(NotFoundError):
++        engine.submit(B, body(adapter="n"))
++
++
++def test_log_is_json_without_secrets(tmp_path):
++    path = tmp_path / "log"
++    engine = make(log_path=str(path))
++    engine.submit(A, body(user='"}\n{"x":"'))
++    drain(engine)
++    text = path.read_text()
++    assert A not in text
++    assert [json.loads(line)["event"] for line in text.splitlines()] == ["submit", "finish"]
++    make(log_path=str(tmp_path)).submit(A, body())
+diff --git b/tests/test_regression_features.py b/tests/test_regression_features.py
+new file mode 100644
+index 0000000..d57d75d
+--- /dev/null
++++ b/tests/test_regression_features.py
+@@ -0,0 +1,218 @@
++"""Regressions for choices, sessions, batches, keys, statements and closing."""
++
++import json
++import threading
++
++import pytest
++
++from servelane import (ClosedError, Config, Engine, NotFoundError, QueueFullError, QuotaError,
++                       RequestError, ServeError, TenantConfig, ToyBackend)
++
++A, B = "key-a", "key-b"
++
++
++def make(backend=None, budget=100_000, **options):
++    tenants = [TenantConfig("a", A, budget), TenantConfig("b", B, budget)]
++    return Engine(Config(tenants), backend, **options)
++
++
++def body(**fields):
++    fields.setdefault("prompt", [1, 2, 3])
++    fields.setdefault("max_tokens", 4)
++    return json.dumps(fields).encode()
++
++
++def drain(engine):
++    for _ in range(3000):
++        if not engine.step():
++            return
++    raise AssertionError("the engine does not finish")
++
++
++class Fixed(ToyBackend):
++    """Always scores token 7 highest and token 9 second."""
++
++    def scores(self, state):
++        scores = [0] * 256
++        scores[7], scores[9] = 30, 10
++        return scores
++
++
++class Blocking(ToyBackend):
++    def __init__(self):
++        self.entered, self.gate = threading.Event(), threading.Event()
++
++    def forward(self, chunks):
++        self.entered.set()
++        assert self.gate.wait(20)
++        return super().forward(chunks)
++
++
++def snapshot(engine, key=A):
++    return (engine.usage(key), engine.metrics(key), engine.statement(key),
++            engine.list_requests(key))
++
++
++@pytest.mark.parametrize("fields", [
++    {"n": 0}, {"n": 5}, {"n": True}, {"min_tokens": 5}, {"repetition_penalty": 1001},
++    {"logprobs": 1}, {"priority": 3}, {"key": ""}, {"key": "k" * 65}, {"session": "A"},
++    {"session": "s", "n": 2},
++])
++def test_bad_new_fields(fields):
++    with pytest.raises(RequestError):
++        make().submit(A, body(**fields))
++
++
++@pytest.mark.parametrize("config", [
++    Config([]), Config([TenantConfig("a", "", 1)]), Config([TenantConfig("a", A, -1)]),
++    Config([TenantConfig("a", A, 1), TenantConfig("a", B, 1)]),
++    Config([TenantConfig("a", A, 1)], batch_tokens=255),
++    Config([TenantConfig("a", A, 1)], block_size=0),
++])
++def test_bad_config(config):
++    with pytest.raises(ServeError):
++        Engine(config)
++
++
++def test_choices_penalty_min_tokens_and_logprobs():
++    engine = make(Fixed())
++    request = engine.submit(A, body(n=2, logprobs=True, repetition_penalty=25, max_tokens=3))
++    assert engine.usage(A)["remaining"] == 100_000 - 9
++    drain(engine)
++    result = engine.poll(A, request)
++    assert [c["tokens"] for c in result["choices"]] == [[7, 9, 7]] * 2
++    assert result["choices"][1]["logprobs"] == [750, 666, 1000]
++    assert result["usage"]["completion_tokens"] == 6
++    assert engine.read(A, request, 1) == [7, 9, 7]
++    for choice in (2, -1, True, "0"):
++        with pytest.raises(RequestError):
++            engine.read(A, request, choice)
++
++
++def test_results_are_copies():
++    engine = make(Fixed())
++    request = engine.submit(A, body(session="s", logprobs=True))
++    drain(engine)
++    engine.poll(A, request)["choices"][0]["tokens"].clear()
++    engine.statement(A)[0]["charge"] = 0
++    engine.session_history(A, "s").clear()
++    assert engine.poll(A, request)["tokens"] == [7] * 4
++    assert engine.statement(A)[0]["charge"] == 7
++    assert engine.session_history(A, "s") == [1, 2, 3, 7, 7, 7, 7]
++    assert engine.statement(B) == [] and engine.list_requests(B) == []
++
++
++def test_failed_batch_leaves_nothing(tmp_path):
++    log = tmp_path / "log"
++    engine = make(budget=30, log_path=str(log))
++    good = body(session="s", key="k")
++    for last, error in ((b"{", RequestError), (body(adapter="x"), NotFoundError),
++                        (body(session="s"), RequestError),
++                        (body(max_tokens=40), QuotaError)):
++        before = snapshot(engine)
++        with pytest.raises(error):
++            engine.submit_many(A, [good, last])
++        assert snapshot(engine) == before and not log.exists()
++        with pytest.raises(NotFoundError):
++            engine.session_history(A, "s")
++    # The first body that fails decides the error.
++    with pytest.raises(QuotaError):
++        engine.submit_many(A, [body(max_tokens=40), b"{"])
++    assert engine.submit(A, body(key="k", max_tokens=1))
++
++
++def test_batch_respects_the_live_limit():
++    engine = make()
++    small = body(prompt=[1], max_tokens=1)
++    engine.submit_many(A, [small] * 3)
++    with pytest.raises(QueueFullError):
++        engine.submit_many(A, [small] * 30)
++    assert len(engine.list_requests(A)) == 3
++    drain(engine)  # finished requests still count until they are released
++    engine.submit_many(A, [small] * 29)
++    with pytest.raises(QueueFullError):
++        engine.submit(A, small)
++
++
++def test_idempotency():
++    engine = make(budget=14)
++    data = body(key="k")
++    first = engine.submit(A, data)
++    assert engine.submit_many(A, [data, data]) == [first, first]
++    assert engine.submit(A, data) == first
++    with pytest.raises(RequestError):
++        engine.submit(A, body(key="k", max_tokens=1))
++    assert engine.submit(B, data) != first
++    assert engine.metrics(A)["submitted"] == 1
++    drain(engine)
++    engine.release(A, first)
++    assert engine.submit(A, body(key="k", max_tokens=1)) != first
++
++
++def test_session_history_changes_only_on_success():
++    engine = make(Fixed())
++    first = engine.submit(A, body(session="s"))
++    with pytest.raises(RequestError):
++        engine.submit(A, body(session="s"))
++    with pytest.raises(RequestError):
++        engine.end_session(A, "s")
++    engine.cancel(A, first)
++    assert engine.session_history(A, "s") == []
++    engine.submit(A, body(session="s", prompt=[5]))
++    drain(engine)
++    assert engine.session_history(A, "s") == [5, 7, 7, 7, 7]
++    with pytest.raises(NotFoundError):
++        engine.session_history(B, "s")
++    for index in range(7):
++        engine.submit(A, body(session=f"t{index}"))
++    with pytest.raises(RequestError):
++        engine.submit(A, body(session="ninth"))
++
++
++def test_priority_starts_first():
++    engine = make()
++    low = [engine.submit(A, body(priority=0)) for _ in range(4)]
++    high = engine.submit(A, body(priority=2))
++    engine.step()
++    assert engine.poll(A, high)["status"] == "running"
++    assert engine.poll(A, low[-1])["status"] == "queued"
++
++
++def test_close_during_a_step(tmp_path):
++    backend = Blocking()
++    path = tmp_path / "state"
++    engine = make(backend, state_path=str(path))
++    request = engine.submit(A, body(n=3))
++    stepper = threading.Thread(target=engine.step, daemon=True)
++    stepper.start()
++    assert backend.entered.wait(10)
++    engine.close()
++    with pytest.raises(ClosedError):
++        engine.submit(A, b"not even json")
++    with pytest.raises(ClosedError):
++        engine.submit_many(A, [])
++    backend.gate.set()
++    stepper.join(10)
++    assert engine.poll(A, request)["finish_reason"] == "cancelled"
++    assert engine.usage(A)["remaining"] == 100_000 - 3
++    assert make(state_path=str(path)).usage(A)["remaining"] == 100_000 - 3
++
++
++def test_close_can_be_retried(tmp_path):
++    engine = make(state_path=str(tmp_path / "missing" / "state"))
++    request = engine.submit(A, body())
++    with pytest.raises(OSError):
++        engine.close()
++    assert engine.poll(A, request)["finish_reason"] == "cancelled"
++    (tmp_path / "missing").mkdir()
++    engine.close()
++
++
++def test_state_of_the_previous_release(tmp_path):
++    path = tmp_path / "state"
++    path.write_text('{"a": 5, "gone": 1}')
++    assert make(state_path=str(path)).usage(A)["remaining"] == 5
++    for text in ('{"a": -1}', '{"a": true}', '{"remaining": {"a": 1}, "b": 2}', "[]"):
++        path.write_text(text)
++        with pytest.raises(ServeError):
++            make(state_path=str(path))
